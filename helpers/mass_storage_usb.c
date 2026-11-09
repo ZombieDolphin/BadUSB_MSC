@@ -405,6 +405,8 @@ static struct usb_string_descriptor* mass_usb_string(const char* ascii, size_t m
 MassStorageUsb* mass_storage_usb_start(
     const char* filename, SCSIDeviceFunc fn, const FuriHalUsbHidConfig* usb_cfg) {
     MassStorageUsb* mass = malloc(sizeof(MassStorageUsb));
+    // Initialize callback pointers before USB can invoke init/deinit handlers.
+    memset(mass, 0, sizeof(*mass));
     mass->usb_prev = furi_hal_usb_get_config();
     mass->usb.init = usb_init;
     mass->usb.deinit = usb_deinit;
