@@ -22,9 +22,8 @@
 #define CSW_STATUS_NOK         (1)
 #define CSW_STATUS_PHASE_ERROR (2)
 
-// must be SCSI_BLOCK_SIZE aligned
-// larger than 0x10000 exceeds size_t, storage_file_* ops fail
-#define USB_MSC_BUF_MAX (0x10000UL - SCSI_BLOCK_SIZE)
+// Must be SCSI_BLOCK_SIZE aligned; keep modest (8 KiB) to avoid OOM on fragmented heap
+#define USB_MSC_BUF_MAX (8192UL)
 
 static usbd_respond usb_ep_config(usbd_device* dev, uint8_t cfg);
 static usbd_respond usb_control(usbd_device* dev, usbd_ctlreq* req, usbd_rqc_callback* callback);
@@ -148,12 +147,27 @@ static int32_t mass_thread_worker(void* context) {
                     uint32_t buf_clamp = MIN(cbw.len, USB_MSC_BUF_MAX);
                     if(buf_clamp > buf_cap) {
                         FURI_LOG_T(TAG, "growing buf %lu -> %lu", buf_cap, buf_clamp);
-                        if(buf) {
+                        uint8_t* new_buf = malloc(buf_clamp);
+                        if(new_buf) {
                             free(buf);
+                            buf = new_buf;
+                            buf_cap = buf_clamp;
+                        } else if(!buf) {
+                            buf = malloc(SCSI_BLOCK_SIZE);
+                            buf_cap = buf ? SCSI_BLOCK_SIZE : 0;
                         }
-                        buf_cap = buf_clamp;
-                        buf = malloc(buf_cap);
                     }
+                    if(!buf || !buf_cap) {
+                        FURI_LOG_E(TAG, "rx buf alloc failed");
+                        usbd_ep_stall(dev, USB_MSC_RX_EP);
+                        csw.sig = CSW_SIG;
+                        csw.tag = cbw.tag;
+                        csw.status = CSW_STATUS_NOK;
+                        csw.residue = cbw.len;
+                        state = StateWriteCSW;
+                        continue;
+                    }
+                    buf_clamp = MIN(buf_clamp, buf_cap);
                     if(buf_len < buf_clamp) {
                         int32_t len =
                             usbd_ep_read(dev, USB_MSC_RX_EP, buf + buf_len, buf_clamp - buf_len);
@@ -189,12 +203,22 @@ static int32_t mass_thread_worker(void* context) {
                     uint32_t buf_clamp = MIN(cbw.len, USB_MSC_BUF_MAX);
                     if(buf_clamp > buf_cap) {
                         FURI_LOG_T(TAG, "growing buf %lu -> %lu", buf_cap, buf_clamp);
-                        if(buf) {
+                        uint8_t* new_buf = malloc(buf_clamp);
+                        if(new_buf) {
                             free(buf);
+                            buf = new_buf;
+                            buf_cap = buf_clamp;
+                        } else if(!buf) {
+                            buf = malloc(SCSI_BLOCK_SIZE);
+                            buf_cap = buf ? SCSI_BLOCK_SIZE : 0;
                         }
-                        buf_cap = buf_clamp;
-                        buf = malloc(buf_cap);
                     }
+                    if(!buf || !buf_cap) {
+                        FURI_LOG_E(TAG, "tx buf alloc failed");
+                        state = StateBuildCSW;
+                        continue;
+                    }
+                    buf_clamp = MIN(buf_clamp, buf_cap);
                     if(!buf_len && !scsi_cmd_tx_data(&scsi, buf, &buf_len, buf_clamp)) {
                         FURI_LOG_W(TAG, "short tx");
                         // usbd_ep_stall(dev, USB_MSC_TX_EP);
@@ -287,6 +311,7 @@ static void usb_init(usbd_device* dev, FuriHalUsbInterface* intf, void* ctx) {
 }
 
 static void usb_deinit(usbd_device* dev) {
+    usb_ep_config(dev, 0);
     usbd_reg_config(dev, NULL);
     usbd_reg_control(dev, NULL);
 
@@ -296,12 +321,12 @@ static void usb_deinit(usbd_device* dev) {
         return;
     }
     mass_cur = NULL;
-    hid_deinit(dev);
 
     if(mass->thread) {
         furi_thread_flags_set(furi_thread_get_id(mass->thread), EventExit);
         furi_thread_join(mass->thread);
     }
+    hid_deinit(dev);
 
     if(!mass->connected && mass->status_cb) {
         mass->status_cb(false, mass->status_cb_context);
@@ -315,7 +340,9 @@ static void usb_wakeup(usbd_device* dev) {
 static void usb_suspend(usbd_device* dev) {
     MassStorageUsb* mass = mass_cur;
     if(!mass || mass->dev != dev) return;
-    furi_thread_flags_set(furi_thread_get_id(mass->thread), EventReset);
+    if(mass->thread) {
+        furi_thread_flags_set(furi_thread_get_id(mass->thread), EventReset);
+    }
     hid_on_suspend(dev);
 }
 
@@ -352,9 +379,8 @@ static usbd_respond usb_ep_config(usbd_device* dev, uint8_t cfg) {
 static usbd_respond usb_control(usbd_device* dev, usbd_ctlreq* req, usbd_rqc_callback* callback) {
     if((req->wIndex & 0xff) == 0) return hid_control(dev, req, callback);
     UNUSED(callback);
-    if((req->wIndex & 0xff) != 1 ||
-       ((USB_REQ_RECIPIENT | USB_REQ_TYPE) & req->bmRequestType) !=
-       (USB_REQ_INTERFACE | USB_REQ_CLASS)) {
+    if((req->wIndex & 0xff) != 1 || ((USB_REQ_RECIPIENT | USB_REQ_TYPE) & req->bmRequestType) !=
+                                        (USB_REQ_INTERFACE | USB_REQ_CLASS)) {
         return usbd_fail;
     }
     switch(req->bRequest) {
@@ -394,19 +420,23 @@ static const struct usb_device_descriptor usb_mass_dev_descr = {
 // USB descriptors must outlive set_config; never point at a temporary config.
 static struct usb_string_descriptor* mass_usb_string(const char* ascii, size_t max_len) {
     size_t len = 0;
-    while(len < max_len && ascii[len]) len++;
+    while(len < max_len && ascii[len])
+        len++;
     struct usb_string_descriptor* desc = malloc(len * 2 + 2);
+    if(!desc) return NULL;
     desc->bLength = len * 2 + 2;
     desc->bDescriptorType = USB_DTYPE_STRING;
-    for(size_t i = 0; i < len; i++) desc->wString[i] = (uint8_t)ascii[i];
+    for(size_t i = 0; i < len; i++)
+        desc->wString[i] = (uint8_t)ascii[i];
     return desc;
 }
 
 MassStorageUsb* mass_storage_usb_start(
-    const char* filename, SCSIDeviceFunc fn, const FuriHalUsbHidConfig* usb_cfg) {
-    MassStorageUsb* mass = malloc(sizeof(MassStorageUsb));
-    // Initialize callback pointers before USB can invoke init/deinit handlers.
-    memset(mass, 0, sizeof(*mass));
+    const char* filename,
+    SCSIDeviceFunc fn,
+    const FuriHalUsbHidConfig* usb_cfg) {
+    MassStorageUsb* mass = calloc(1, sizeof(MassStorageUsb));
+    if(!mass) return NULL;
     mass->usb_prev = furi_hal_usb_get_config();
     mass->usb.init = usb_init;
     mass->usb.deinit = usb_deinit;
@@ -415,8 +445,8 @@ MassStorageUsb* mass_storage_usb_start(
     mass->device_descriptor = usb_mass_dev_descr;
     // The composite device must use its own configurable descriptor, not the
     // stock HID-only descriptor and not an immutable, hardcoded VID/PID.
-    if(usb_cfg && usb_cfg->vid > 0 && usb_cfg->vid <= 0xffff &&
-       usb_cfg->pid > 0 && usb_cfg->pid <= 0xffff) {
+    if(usb_cfg && usb_cfg->vid > 0 && usb_cfg->vid <= 0xffff && usb_cfg->pid > 0 &&
+       usb_cfg->pid <= 0xffff) {
         mass->device_descriptor.idVendor = usb_cfg->vid;
         mass->device_descriptor.idProduct = usb_cfg->pid;
     }
@@ -439,10 +469,11 @@ MassStorageUsb* mass_storage_usb_start(
     mass->usb.str_serial_descr = mass_usb_string(filename, 63);
 
     mass->fn = fn;
-    mass->thread = furi_thread_alloc_ex("MassStorageUsb", 1024, mass_thread_worker, mass);
-    if(!furi_hal_usb_set_config(&mass->usb, mass)) {
-        FURI_LOG_E(TAG, "USB locked, cannot start Mass Storage");
-        furi_thread_free(mass->thread);
+    mass->thread = furi_thread_alloc_ex("MassStorageUsb", 2048, mass_thread_worker, mass);
+    if(!mass->usb.str_manuf_descr || !mass->usb.str_prod_descr || !mass->usb.str_serial_descr ||
+       !mass->thread || !furi_hal_usb_set_config(&mass->usb, mass)) {
+        FURI_LOG_E(TAG, "USB locked or OOM, cannot start Mass Storage");
+        if(mass->thread) furi_thread_free(mass->thread);
         free(mass->usb.str_manuf_descr);
         free(mass->usb.str_prod_descr);
         free(mass->usb.str_serial_descr);
@@ -453,6 +484,7 @@ MassStorageUsb* mass_storage_usb_start(
 }
 
 void mass_storage_usb_stop(MassStorageUsb* mass) {
+    if(!mass) return;
     furi_hal_usb_set_config(mass->usb_prev, NULL);
     furi_thread_free(mass->thread);
     free(mass->usb.str_manuf_descr);

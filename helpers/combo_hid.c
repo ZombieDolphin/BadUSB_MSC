@@ -12,7 +12,8 @@
 #define HID_EP_OUT 0x01
 #define HID_EP_SZ  0x10
 
-#define HID_INTERVAL 2
+#define HID_INTERVAL        2
+#define HID_SEND_TIMEOUT_MS 100
 
 struct HidIntfDescriptor {
     struct usb_interface_descriptor hid;
@@ -346,7 +347,6 @@ bool combo_hid_consumer_key_release_all(void) {
     return hid_send_report(ReportIdConsumer);
 }
 
-
 void hid_init(usbd_device* dev, FuriHalUsbInterface* intf, void* ctx) {
     UNUSED(intf);
     UNUSED(ctx);
@@ -365,13 +365,15 @@ void hid_init(usbd_device* dev, FuriHalUsbInterface* intf, void* ctx) {
 void hid_deinit(usbd_device* dev) {
     UNUSED(dev);
     hid_connected = false;
+    usb_dev = NULL;
     if(callback != NULL) callback(false, cb_ctx);
     callback = NULL;
     cb_ctx = NULL;
-    usb_dev = NULL;
-    if(hid_semaphore != NULL) {
-        furi_semaphore_free(hid_semaphore);
-        hid_semaphore = NULL;
+    FuriSemaphore* sem = hid_semaphore;
+    hid_semaphore = NULL;
+    if(sem != NULL) {
+        furi_semaphore_release(sem);
+        furi_semaphore_free(sem);
     }
 }
 
@@ -389,7 +391,9 @@ void hid_on_suspend(usbd_device* dev) {
     UNUSED(dev);
     if(hid_connected) {
         hid_connected = false;
-        furi_semaphore_release(hid_semaphore);
+        if(hid_semaphore != NULL) {
+            furi_semaphore_release(hid_semaphore);
+        }
         if(callback != NULL) {
             callback(false, cb_ctx);
         }
@@ -397,42 +401,45 @@ void hid_on_suspend(usbd_device* dev) {
 }
 
 static bool hid_send_report(uint8_t report_id) {
-    if((hid_semaphore == NULL) || (hid_connected == false)) return false;
+    FuriSemaphore* sem = hid_semaphore;
+    if((sem == NULL) || (usb_dev == NULL) || (hid_connected == false)) return false;
     if((boot_protocol == true) && (report_id != ReportIdKeyboard)) return false;
 
-    FuriStatus status = furi_semaphore_acquire(hid_semaphore, HID_INTERVAL * 2);
-    if(status == FuriStatusErrorTimeout) {
+    FuriStatus status = furi_semaphore_acquire(sem, HID_SEND_TIMEOUT_MS);
+    if(status != FuriStatusOk) {
         return false;
     }
-    furi_check(status == FuriStatusOk);
-    if(hid_connected == false) {
-        // Return the acquired token if the USB link drops before transmission.
-        furi_semaphore_release(hid_semaphore);
+    usbd_device* dev = usb_dev;
+    if((hid_connected == false) || (dev == NULL) || (hid_semaphore != sem)) {
+        // Return the acquired token if the USB link dropped before transmission.
+        if(hid_semaphore == sem) {
+            furi_semaphore_release(sem);
+        }
         return false;
     }
     if(boot_protocol == true) {
-        usbd_ep_write(
-            usb_dev, HID_EP_IN, &hid_report.keyboard.boot, sizeof(hid_report.keyboard.boot));
+        usbd_ep_write(dev, HID_EP_IN, &hid_report.keyboard.boot, sizeof(hid_report.keyboard.boot));
     } else {
         if(report_id == ReportIdKeyboard)
-            usbd_ep_write(usb_dev, HID_EP_IN, &hid_report.keyboard, sizeof(hid_report.keyboard));
+            usbd_ep_write(dev, HID_EP_IN, &hid_report.keyboard, sizeof(hid_report.keyboard));
         else if(report_id == ReportIdMouse)
-            usbd_ep_write(usb_dev, HID_EP_IN, &hid_report.mouse, sizeof(hid_report.mouse));
+            usbd_ep_write(dev, HID_EP_IN, &hid_report.mouse, sizeof(hid_report.mouse));
         else if(report_id == ReportIdConsumer)
-            usbd_ep_write(usb_dev, HID_EP_IN, &hid_report.consumer, sizeof(hid_report.consumer));
+            usbd_ep_write(dev, HID_EP_IN, &hid_report.consumer, sizeof(hid_report.consumer));
     }
     return true;
 }
 
 static void hid_txrx_ep_callback(usbd_device* dev, uint8_t event, uint8_t ep) {
-    UNUSED(dev);
     if(event == usbd_evt_eptx) {
-        furi_semaphore_release(hid_semaphore);
+        if(hid_semaphore != NULL) {
+            furi_semaphore_release(hid_semaphore);
+        }
     } else if(boot_protocol == true) {
-        usbd_ep_read(usb_dev, ep, &led_state, sizeof(led_state));
+        usbd_ep_read(dev, ep, &led_state, sizeof(led_state));
     } else {
         struct HidReportLED leds;
-        usbd_ep_read(usb_dev, ep, &leds, sizeof(leds));
+        usbd_ep_read(dev, ep, &leds, sizeof(leds));
         led_state = leds.led_state;
     }
 }
@@ -454,6 +461,9 @@ usbd_respond hid_ep_config(usbd_device* dev, uint8_t cfg) {
         usbd_reg_endpoint(dev, HID_EP_IN, hid_txrx_ep_callback);
         usbd_reg_endpoint(dev, HID_EP_OUT, hid_txrx_ep_callback);
         usbd_ep_write(dev, HID_EP_IN, 0, 0);
+        if(hid_semaphore != NULL) {
+            furi_semaphore_release(hid_semaphore);
+        }
         boot_protocol = false; /* BIOS will SET_PROTOCOL if it wants this */
         return usbd_ack;
     default:
@@ -525,81 +535,90 @@ struct ComboConfigDescriptor {
 } FURI_PACKED;
 
 static const struct ComboConfigDescriptor combo_cfg_desc = {
-    .config = {
-        .bLength = sizeof(struct usb_config_descriptor),
-        .bDescriptorType = USB_DTYPE_CONFIGURATION,
-        .wTotalLength = sizeof(struct ComboConfigDescriptor),
-        .bNumInterfaces = 2,
-        .bConfigurationValue = 1,
-        .iConfiguration = NO_DESCRIPTOR,
-        .bmAttributes = USB_CFG_ATTR_RESERVED | USB_CFG_ATTR_SELFPOWERED,
-        .bMaxPower = USB_CFG_POWER_MA(100),
-    },
-    .hid = {
-        .hid = {
+    .config =
+        {
+            .bLength = sizeof(struct usb_config_descriptor),
+            .bDescriptorType = USB_DTYPE_CONFIGURATION,
+            .wTotalLength = sizeof(struct ComboConfigDescriptor),
+            .bNumInterfaces = 2,
+            .bConfigurationValue = 1,
+            .iConfiguration = NO_DESCRIPTOR,
+            .bmAttributes = USB_CFG_ATTR_RESERVED | USB_CFG_ATTR_SELFPOWERED,
+            .bMaxPower = USB_CFG_POWER_MA(100),
+        },
+    .hid =
+        {
+            .hid =
+                {
+                    .bLength = sizeof(struct usb_interface_descriptor),
+                    .bDescriptorType = USB_DTYPE_INTERFACE,
+                    .bInterfaceNumber = 0,
+                    .bAlternateSetting = 0,
+                    .bNumEndpoints = 2,
+                    .bInterfaceClass = USB_CLASS_HID,
+                    .bInterfaceSubClass = USB_HID_SUBCLASS_BOOT,
+                    .bInterfaceProtocol = USB_HID_PROTO_KEYBOARD,
+                    .iInterface = NO_DESCRIPTOR,
+                },
+            .hid_desc =
+                {
+                    .bLength = sizeof(struct combo_usb_hid_descriptor),
+                    .bDescriptorType = USB_DTYPE_HID,
+                    .bcdHID = VERSION_BCD(1, 0, 0),
+                    .bCountryCode = USB_HID_COUNTRY_NONE,
+                    .bNumDescriptors = 1,
+                    .bDescriptorType0 = USB_DTYPE_HID_REPORT,
+                    .wDescriptorLength0 = sizeof(hid_report_desc),
+                },
+            .hid_ep_in =
+                {
+                    .bLength = sizeof(struct usb_endpoint_descriptor),
+                    .bDescriptorType = USB_DTYPE_ENDPOINT,
+                    .bEndpointAddress = HID_EP_IN,
+                    .bmAttributes = USB_EPTYPE_INTERRUPT,
+                    .wMaxPacketSize = HID_EP_SZ,
+                    .bInterval = HID_INTERVAL,
+                },
+            .hid_ep_out =
+                {
+                    .bLength = sizeof(struct usb_endpoint_descriptor),
+                    .bDescriptorType = USB_DTYPE_ENDPOINT,
+                    .bEndpointAddress = HID_EP_OUT,
+                    .bmAttributes = USB_EPTYPE_INTERRUPT,
+                    .wMaxPacketSize = HID_EP_SZ,
+                    .bInterval = HID_INTERVAL,
+                },
+        },
+    .msc =
+        {
             .bLength = sizeof(struct usb_interface_descriptor),
             .bDescriptorType = USB_DTYPE_INTERFACE,
-            .bInterfaceNumber = 0,
+            .bInterfaceNumber = 1,
             .bAlternateSetting = 0,
             .bNumEndpoints = 2,
-            .bInterfaceClass = USB_CLASS_HID,
-            .bInterfaceSubClass = USB_HID_SUBCLASS_BOOT,
-            .bInterfaceProtocol = USB_HID_PROTO_KEYBOARD,
+            .bInterfaceClass = USB_CLASS_MASS_STORAGE,
+            .bInterfaceSubClass = 0x06,
+            .bInterfaceProtocol = 0x50,
             .iInterface = NO_DESCRIPTOR,
         },
-        .hid_desc = {
-            .bLength = sizeof(struct combo_usb_hid_descriptor),
-            .bDescriptorType = USB_DTYPE_HID,
-            .bcdHID = VERSION_BCD(1, 0, 0),
-            .bCountryCode = USB_HID_COUNTRY_NONE,
-            .bNumDescriptors = 1,
-            .bDescriptorType0 = USB_DTYPE_HID_REPORT,
-            .wDescriptorLength0 = sizeof(hid_report_desc),
-        },
-        .hid_ep_in = {
+    .msc_out =
+        {
             .bLength = sizeof(struct usb_endpoint_descriptor),
             .bDescriptorType = USB_DTYPE_ENDPOINT,
-            .bEndpointAddress = HID_EP_IN,
-            .bmAttributes = USB_EPTYPE_INTERRUPT,
-            .wMaxPacketSize = HID_EP_SZ,
-            .bInterval = HID_INTERVAL,
+            .bEndpointAddress = 0x02,
+            .bmAttributes = USB_EPTYPE_BULK,
+            .wMaxPacketSize = 64,
+            .bInterval = 0,
         },
-        .hid_ep_out = {
+    .msc_in =
+        {
             .bLength = sizeof(struct usb_endpoint_descriptor),
             .bDescriptorType = USB_DTYPE_ENDPOINT,
-            .bEndpointAddress = HID_EP_OUT,
-            .bmAttributes = USB_EPTYPE_INTERRUPT,
-            .wMaxPacketSize = HID_EP_SZ,
-            .bInterval = HID_INTERVAL,
+            .bEndpointAddress = 0x82,
+            .bmAttributes = USB_EPTYPE_BULK,
+            .wMaxPacketSize = 64,
+            .bInterval = 0,
         },
-    },
-    .msc = {
-        .bLength = sizeof(struct usb_interface_descriptor),
-        .bDescriptorType = USB_DTYPE_INTERFACE,
-        .bInterfaceNumber = 1,
-        .bAlternateSetting = 0,
-        .bNumEndpoints = 2,
-        .bInterfaceClass = USB_CLASS_MASS_STORAGE,
-        .bInterfaceSubClass = 0x06,
-        .bInterfaceProtocol = 0x50,
-        .iInterface = NO_DESCRIPTOR,
-    },
-    .msc_out = {
-        .bLength = sizeof(struct usb_endpoint_descriptor),
-        .bDescriptorType = USB_DTYPE_ENDPOINT,
-        .bEndpointAddress = 0x02,
-        .bmAttributes = USB_EPTYPE_BULK,
-        .wMaxPacketSize = 64,
-        .bInterval = 0,
-    },
-    .msc_in = {
-        .bLength = sizeof(struct usb_endpoint_descriptor),
-        .bDescriptorType = USB_DTYPE_ENDPOINT,
-        .bEndpointAddress = 0x82,
-        .bmAttributes = USB_EPTYPE_BULK,
-        .wMaxPacketSize = 64,
-        .bInterval = 0,
-    },
 };
 
 void* combo_usb_config_descriptor(void) {

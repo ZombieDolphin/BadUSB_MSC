@@ -7,9 +7,9 @@ App(
     stack_size=6 * 1024,
     fap_icon="icon.png",
     fap_icon_assets="icons",
-    # Keyboard .kl tables are embedded into the FAP and auto-installed on start.
     fap_category="USB",
     fap_author="ZombieDolphin",
+    fap_weburl="https://github.com/ZombieDolphin/BadUSB_MSC",
     fap_description="BadUSB scripts and isolated USB Mass Storage",
     fap_version="0.1",
     fap_libs=["assets", "ble_profile"],

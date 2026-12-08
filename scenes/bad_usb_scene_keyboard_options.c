@@ -26,8 +26,7 @@ void bad_usb_scene_keyboard_options_on_enter(void* context) {
     }
 
     // Real right-hand value, not text pasted into a long single line.
-    VariableItem* item = variable_item_list_add(
-        list, "Keyboard Layout", 0, NULL, NULL);
+    VariableItem* item = variable_item_list_add(list, "Keyboard Layout", 0, NULL, NULL);
     variable_item_set_current_value_text(item, layout);
     variable_item_list_set_enter_callback(list, bad_usb_keyboard_options_callback, app);
     view_dispatcher_switch_to_view(app->view_dispatcher, BadUsbAppViewConfig);
