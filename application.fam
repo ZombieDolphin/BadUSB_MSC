@@ -11,6 +11,6 @@ App(
     fap_author="ZombieDolphin",
     fap_weburl="https://github.com/ZombieDolphin/BadUSB_MSC",
     fap_description="BadUSB scripts and isolated USB Mass Storage",
-    fap_version="0.1",
+    fap_version="0.1.1",
     fap_libs=["assets", "ble_profile"],
 )
